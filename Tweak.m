@@ -45,6 +45,10 @@ static IMP WCDOriginalBarItemDidMove;
 static IMP WCDOriginalBarItemIntrinsicSize;
 static IMP WCDOriginalBarItemSizeThatFits;
 static IMP WCDOriginalNavigationBarLayout;
+// FIX: chat-page nav-bar/title glass (see "Chat Navigation Bar & Title Glass Fix" below)
+static IMP WCDOriginalChatVCViewWillAppear;
+static IMP WCDOriginalChatVCViewDidAppear;
+static IMP WCDOriginalChatVCViewDidLayout;
 
 static Class WCDRightTopMenuBtnClass;
 static IMP WCDOriginalRightTopMenuLayout;
@@ -490,6 +494,9 @@ static CGSize WCDHookBarItemSizeThatFits(id self, SEL selector, CGSize size) {
     return WCDPadNavButtonSize(self, orig);
 }
 
+// Forward declaration: defined in the chat-fix section below.
+static BOOL WCDHasNativeNavPlatterInAncestors(UIView *view);
+
 static void WCDEnhanceBarItemView(UIView *barItem) {
     if (!barItem) return;
     // FIX: only strip glass when the item is no longer in any navigation
@@ -500,6 +507,18 @@ static void WCDEnhanceBarItemView(UIView *barItem) {
         UIView *oldGlass = [barItem viewWithTag:WCDFauxGlassTag];
         if ([oldGlass isKindOfClass:WCDFauxGlassView.class]) {
             [oldGlass removeFromSuperview];
+        }
+        return;
+    }
+    // FIX (merged with Gemini's proposal): on iOS 26+, if WeChat's own
+    // native glass capsule (platter) is already active above this item,
+    // remove our fallback instead of stacking a second glass on top.
+    // The native capsule only appears after a scroll, which is exactly
+    // when the double-glass risk shows up.
+    if (!WCDIsBelowIOS26() && WCDHasNativeNavPlatterInAncestors(barItem)) {
+        UIView *ownedGlass = [barItem viewWithTag:WCDFauxGlassTag];
+        if ([ownedGlass isKindOfClass:WCDFauxGlassView.class]) {
+            [ownedGlass removeFromSuperview];
         }
         return;
     }
@@ -559,64 +578,163 @@ static void WCDHookBarItemDidMoveToSuperview(id self, SEL selector) {
     });
 }
 
-// FIX (title / remark name has no glass at all): the plugin
-// deliberately skips TitleView everywhere — WCDIsInsideNavigationButtonBar
-// returns NO for it, the glass factory returns early for TitleView
-// content, and no hook ever enhances it. In the screenshots the
-// centre title ("iioy") is bare in BOTH states, while the back and
-// search buttons get glass after a scroll. Give the title the same
-// pill: glass sized to the label(s) inside it, not to the full-width
-// title container, so it does not become a bar-wide sheet.
-static void WCDTitleLabelUnion(UIView *view, UIView *host, int depth, CGRect *ioRect) {
-    if (!view || view.hidden || view.alpha < 0.01 || depth > 3) return;
-    if ([view isKindOfClass:UILabel.class]) {
-        NSString *text = [(UILabel *)view text];
-        if (text.length > 0 && !CGRectIsEmpty(view.bounds)) {
-            CGRect r = [view convertRect:view.bounds toView:host];
-            *ioRect = CGRectIsEmpty(*ioRect) ? r : CGRectUnion(*ioRect, r);
+// FIX (chat page top bar + title, merged with Gemini's proposal):
+// Root cause, refined: on iOS 26 the nav bar uses scrollEdgeAppearance
+// while the message list sits at its top edge. In a short chat (few
+// messages, nothing under the bar on entry) the bar stays in that
+// top-edge transparent state, so WeChat's own glass capsules never
+// show until the first scroll switches to standardAppearance. That is
+// why it only happens in some contacts. The title is a custom
+// navigationItem.titleView (MMTitleView / TitleView), not a
+// UIBarButtonItem, so iOS 26 never glasses it on its own, and the
+// plugin explicitly skips TitleView in three places. Fix, scoped to
+// the chat page only (BaseMsgContentViewController) so home, settings
+// and other pages' titles are untouched:
+//   1. sync scrollEdgeAppearance = standardAppearance on entry, so the
+//      native capsules are active immediately;
+//   2. sweep the chat nav bar's buttons and attach fallback glass where
+//      the native capsule is still missing, removing the fallback again
+//      once the native capsule appears (no double glass);
+//   3. mount an adaptive-width glass pill on the chat titleView only.
+// WCDFauxGlassView uses native UIGlassEffect on iOS 26+, so the title
+// pill is native glass there and faux glass below iOS 26.
+#pragma mark - Chat Navigation Bar & Title Glass Fix
+
+static BOOL WCDHasNativeNavPlatterInAncestors(UIView *view) {
+    UIView *cur = view.superview;
+    int depth = 0;
+    while (cur && depth < 6) {
+        NSString *cls = NSStringFromClass(cur.class);
+        if ([cls containsString:@"Platter"] || [cls containsString:@"GlassEffect"]) {
+            if (!cur.hidden && cur.alpha >= 0.01) return YES;
         }
-        return;
+        for (UIView *sub in cur.subviews) {
+            if (sub == view || [sub isKindOfClass:WCDFauxGlassView.class]) continue;
+            if (sub.hidden || sub.alpha < 0.01) continue;
+            NSString *sCls = NSStringFromClass(sub.class);
+            if ([sCls containsString:@"Platter"] ||
+                ([sub isKindOfClass:UIVisualEffectView.class] && ((UIVisualEffectView *)sub).effect)) {
+                return YES;
+            }
+        }
+        if ([cur isKindOfClass:UINavigationBar.class]) break;
+        cur = cur.superview;
+        depth++;
     }
-    for (UIView *sub in view.subviews) WCDTitleLabelUnion(sub, host, depth + 1, ioRect);
+    return NO;
 }
 
-static void WCDEnhanceNavTitleView(UIView *titleView) {
-    if (!titleView || titleView.hidden || titleView.alpha < 0.01) return;
-    if (CGRectIsEmpty(titleView.bounds)) return;
-    CGRect labelRect = CGRectZero;
-    WCDTitleLabelUnion(titleView, titleView, 0, &labelRect);
-    if (CGRectIsEmpty(labelRect) || labelRect.size.width < 8.0) return;
-    CGFloat pillH = MIN(36.0, labelRect.size.height + 10.0);
-    if (pillH < 24.0) pillH = 24.0;
-    CGFloat pillW = MIN(labelRect.size.width + 24.0, titleView.bounds.size.width);
-    if (pillW < 20.0) return;
-    CGRect pillFrame = CGRectMake(floor((titleView.bounds.size.width - pillW) * 0.5),
-                                  floor((titleView.bounds.size.height - pillH) * 0.5),
+static void WCDEnsureChatBarItemsGlassInView(UIView *view) {
+    if (!view) return;
+    // WCDEnhanceBarItemView itself handles the in-nav-bar check and the
+    // native-platter dedup, so this sweep only has to find the items.
+    if ((WCDBarItemCustomViewClass && [view isKindOfClass:WCDBarItemCustomViewClass]) ||
+        (WCDRightTopMenuBtnClass && [view isKindOfClass:WCDRightTopMenuBtnClass])) {
+        WCDEnhanceBarItemView(view);
+        return;
+    }
+    for (UIView *sub in view.subviews) {
+        WCDEnsureChatBarItemsGlassInView(sub);
+    }
+}
+
+static UIView *WCDFindChatTitleView(UIViewController *vc, UINavigationBar *bar) {
+    UIView *titleView = vc.navigationItem.titleView;
+    if (titleView && !titleView.hidden && titleView.alpha >= 0.01) return titleView;
+    if (!bar) return nil;
+    for (UIView *sub in bar.subviews) {
+        for (UIView *child in sub.subviews) {
+            NSString *cls = NSStringFromClass(child.class);
+            if (([cls containsString:@"TitleView"] || [cls containsString:@"TitleControl"]) &&
+                !child.hidden && child.alpha >= 0.01) {
+                return child;
+            }
+        }
+    }
+    return nil;
+}
+
+static void WCDMountChatTitleGlass(UIViewController *vc) {
+    UINavigationBar *bar = vc.navigationController.navigationBar;
+    if (!bar || bar.hidden) return;
+    UIView *titleView = WCDFindChatTitleView(vc, bar);
+    if (!titleView || CGRectIsEmpty(titleView.bounds)) return;
+
+    CGRect contentRect = CGRectNull;
+    for (UIView *sub in titleView.subviews) {
+        if (sub.tag == WCDFauxGlassTag || sub.hidden || sub.alpha < 0.01) continue;
+        if (CGRectIsEmpty(sub.frame)) continue;
+        contentRect = CGRectIsNull(contentRect) ? sub.frame : CGRectUnion(contentRect, sub.frame);
+    }
+    if (CGRectIsNull(contentRect)) {
+        CGSize fit = [titleView sizeThatFits:titleView.bounds.size];
+        CGFloat w = fit.width > 0.0 ? MIN(fit.width, titleView.bounds.size.width) : titleView.bounds.size.width;
+        CGFloat h = fit.height > 0.0 ? MIN(fit.height, titleView.bounds.size.height) : titleView.bounds.size.height;
+        contentRect = CGRectMake((titleView.bounds.size.width - w) * 0.5,
+                                 (titleView.bounds.size.height - h) * 0.5, w, h);
+    }
+
+    CGFloat pillH = MAX(36.0, MIN(44.0, contentRect.size.height + 12.0));
+    CGFloat maxW = MAX(64.0, titleView.bounds.size.width);
+    CGFloat pillW = MIN(maxW, MAX(64.0, contentRect.size.width + 28.0));
+    CGRect pillFrame = CGRectMake(floor(CGRectGetMidX(contentRect) - pillW * 0.5),
+                                  floor(CGRectGetMidY(contentRect) - pillH * 0.5),
                                   pillW, pillH);
+
+    // Keep the pill centred inside the titleView and never overflowing it.
+    if (pillFrame.origin.x < 0.0) pillFrame.origin.x = 0.0;
+    if (CGRectGetMaxX(pillFrame) > titleView.bounds.size.width) {
+        pillFrame.origin.x = MAX(0.0, titleView.bounds.size.width - pillFrame.size.width);
+    }
+
     titleView.clipsToBounds = NO;
     WCDAttachFauxGlass(titleView, pillFrame, pillH * 0.5);
+}
+
+static void WCDRefreshChatNavGlass(UIViewController *vc) {
+    if (!vc || ![vc isKindOfClass:UIViewController.class]) return;
+    UINavigationBar *bar = vc.navigationController.navigationBar;
+    if (!bar || bar.hidden) return;
+
+    // Sync the scroll-edge appearance so a short chat (list at top edge)
+    // does not suppress the liquid-glass capsules on entry.
+    UINavigationItem *item = vc.navigationItem;
+    if (item.standardAppearance && item.scrollEdgeAppearance != item.standardAppearance) {
+        item.scrollEdgeAppearance = item.standardAppearance;
+        [bar setNeedsLayout];
+        [bar layoutIfNeeded];
+    }
+
+    WCDEnsureChatBarItemsGlassInView(bar);
+    WCDMountChatTitleGlass(vc);
+}
+
+static void WCDHookChatVCViewWillAppear(id self, SEL selector, BOOL animated) {
+    ((void (*)(id, SEL, BOOL))WCDOriginalChatVCViewWillAppear)(self, selector, animated);
+    WCDRefreshChatNavGlass(self);
+}
+
+static void WCDHookChatVCViewDidAppear(id self, SEL selector, BOOL animated) {
+    ((void (*)(id, SEL, BOOL))WCDOriginalChatVCViewDidAppear)(self, selector, animated);
+    WCDRefreshChatNavGlass(self);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        WCDRefreshChatNavGlass(self);
+    });
+}
+
+static void WCDHookChatVCViewDidLayout(id self, SEL selector) {
+    ((void (*)(id, SEL))WCDOriginalChatVCViewDidLayout)(self, selector);
+    WCDRefreshChatNavGlass(self);
 }
 
 // FIX: re-enhance every bar item whenever the navigation bar itself
 // lays out. UINavigationBar layout fires on push, on appearance
 // changes and when content scrolls under the bar, so this covers the
-// entry case that the per-item layout hooks miss.
+// entry case that the per-item layout hooks miss. Title glass is NOT
+// done here: it is chat-page-only via WCDRefreshChatNavGlass, so other
+// pages' titles stay untouched.
 static void WCDEnhanceNavigationBarItems(UIView *view) {
     if (!view) return;
-    if ([view isKindOfClass:UINavigationBar.class]) {
-        // UINavigationItem.titleView is not always a "TitleView" class,
-        // so try it explicitly as well as the sweep below.
-        id topItem = ((id (*)(id, SEL))objc_msgSend)(view, sel_registerName("topItem"));
-        if ([topItem respondsToSelector:sel_registerName("titleView")]) {
-            UIView *tv = ((UIView *(*)(id, SEL))objc_msgSend)(topItem, sel_registerName("titleView"));
-            if (tv) WCDEnhanceNavTitleView(tv);
-        }
-    }
-    NSString *cls = NSStringFromClass(view.class);
-    if ([cls containsString:@"TitleView"]) {
-        WCDEnhanceNavTitleView(view);
-        return; // do not recurse into the title for more title pills
-    }
     if ((WCDBarItemCustomViewClass && [view isKindOfClass:WCDBarItemCustomViewClass]) ||
         (WCDRightTopMenuBtnClass && [view isKindOfClass:WCDRightTopMenuBtnClass])) {
         WCDEnhanceBarItemView(view);
@@ -1653,6 +1771,22 @@ static unsigned WCDInstallLowIOSGlassHooks(void) {
     installed += WCDInstallMethod(UINavigationBar.class, @selector(layoutSubviews),
                                   (IMP)WCDHookNavigationBarLayoutSubviews, &WCDOriginalNavigationBarLayout,
                                   @encode(void), 2, NULL);
+    // FIX (chat page only, merged with Gemini's proposal): hook the chat
+    // controller so the top bar + title get glass on entry, not only
+    // after the first scroll. Also installed in the cross-version
+    // section so it runs on iOS 26+ and below.
+    Class chatVCCls = NSClassFromString(@"BaseMsgContentViewController");
+    if (chatVCCls) {
+        installed += WCDInstallMethod(chatVCCls, @selector(viewWillAppear:),
+                                      (IMP)WCDHookChatVCViewWillAppear, &WCDOriginalChatVCViewWillAppear,
+                                      @encode(void), 3, @encode(BOOL));
+        installed += WCDInstallMethod(chatVCCls, @selector(viewDidAppear:),
+                                      (IMP)WCDHookChatVCViewDidAppear, &WCDOriginalChatVCViewDidAppear,
+                                      @encode(void), 3, @encode(BOOL));
+        installed += WCDInstallMethod(chatVCCls, @selector(viewDidLayoutSubviews),
+                                      (IMP)WCDHookChatVCViewDidLayout, &WCDOriginalChatVCViewDidLayout,
+                                      @encode(void), 2, NULL);
+    }
     WCDInputToolViewBarClass = NSClassFromString(@"InputToolViewBar");
     if (WCDInputToolViewBarClass) {
         installed += WCDInstallMethod(WCDInputToolViewBarClass, @selector(layoutSubviews),
