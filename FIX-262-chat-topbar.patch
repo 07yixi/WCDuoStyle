@@ -35,7 +35,7 @@ index d67d9f1..b1de07e 100644
  ## 文件
  
 diff --git a/Tweak.m b/Tweak.m
-index 9b360e7..337395e 100644
+index 9b360e7..c081a6b 100644
 --- a/Tweak.m
 +++ b/Tweak.m
 @@ -49,6 +49,7 @@ static IMP WCDOriginalNavigationBarLayout;
@@ -80,7 +80,15 @@ index 9b360e7..337395e 100644
  #pragma mark - Visual Switches
  
  static BOOL WCDHookReturnYES(id self, SEL selector) {
-@@ -515,7 +543,11 @@ static void WCDEnhanceBarItemView(UIView *barItem) {
+@@ -496,6 +524,7 @@ static CGSize WCDHookBarItemSizeThatFits(id self, SEL selector, CGSize size) {
+ 
+ // Forward declaration: defined in the chat-fix section below.
+ static BOOL WCDHasNativeNavPlatterInAncestors(UIView *view);
++static BOOL WCDViewBelongsToChatVC(UIView *view);
+ 
+ static void WCDEnhanceBarItemView(UIView *barItem) {
+     if (!barItem) return;
+@@ -515,7 +544,11 @@ static void WCDEnhanceBarItemView(UIView *barItem) {
      // remove our fallback instead of stacking a second glass on top.
      // The native capsule only appears after a scroll, which is exactly
      // when the double-glass risk shows up.
@@ -93,7 +101,7 @@ index 9b360e7..337395e 100644
          UIView *ownedGlass = [barItem viewWithTag:WCDFauxGlassTag];
          if ([ownedGlass isKindOfClass:WCDFauxGlassView.class]) {
              [ownedGlass removeFromSuperview];
-@@ -601,40 +633,98 @@ static void WCDHookBarItemDidMoveToSuperview(id self, SEL selector) {
+@@ -601,40 +634,98 @@ static void WCDHookBarItemDidMoveToSuperview(id self, SEL selector) {
  #pragma mark - Chat Navigation Bar & Title Glass Fix
  
  static BOOL WCDHasNativeNavPlatterInAncestors(UIView *view) {
@@ -210,7 +218,7 @@ index 9b360e7..337395e 100644
      }
  }
  
-@@ -688,7 +778,9 @@ static void WCDMountChatTitleGlass(UIViewController *vc) {
+@@ -688,7 +779,9 @@ static void WCDMountChatTitleGlass(UIViewController *vc) {
      }
  
      titleView.clipsToBounds = NO;
@@ -221,7 +229,7 @@ index 9b360e7..337395e 100644
  }
  
  static void WCDRefreshChatNavGlass(UIViewController *vc) {
-@@ -705,7 +797,7 @@ static void WCDRefreshChatNavGlass(UIViewController *vc) {
+@@ -705,7 +798,7 @@ static void WCDRefreshChatNavGlass(UIViewController *vc) {
          [bar layoutIfNeeded];
      }
  
@@ -230,7 +238,7 @@ index 9b360e7..337395e 100644
      WCDMountChatTitleGlass(vc);
  }
  
-@@ -727,6 +819,13 @@ static void WCDHookChatVCViewDidLayout(id self, SEL selector) {
+@@ -727,6 +820,13 @@ static void WCDHookChatVCViewDidLayout(id self, SEL selector) {
      WCDRefreshChatNavGlass(self);
  }
  
@@ -244,7 +252,7 @@ index 9b360e7..337395e 100644
  // FIX: re-enhance every bar item whenever the navigation bar itself
  // lays out. UINavigationBar layout fires on push, on appearance
  // changes and when content scrolls under the bar, so this covers the
-@@ -1786,6 +1885,14 @@ static unsigned WCDInstallLowIOSGlassHooks(void) {
+@@ -1786,6 +1886,14 @@ static unsigned WCDInstallLowIOSGlassHooks(void) {
          installed += WCDInstallMethod(chatVCCls, @selector(viewDidLayoutSubviews),
                                        (IMP)WCDHookChatVCViewDidLayout, &WCDOriginalChatVCViewDidLayout,
                                        @encode(void), 2, NULL);

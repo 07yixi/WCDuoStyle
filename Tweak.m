@@ -524,6 +524,7 @@ static CGSize WCDHookBarItemSizeThatFits(id self, SEL selector, CGSize size) {
 
 // Forward declaration: defined in the chat-fix section below.
 static BOOL WCDHasNativeNavPlatterInAncestors(UIView *view);
+static BOOL WCDViewBelongsToChatVC(UIView *view);
 
 static void WCDEnhanceBarItemView(UIView *barItem) {
     if (!barItem) return;
