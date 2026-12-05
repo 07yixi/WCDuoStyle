@@ -1,0 +1,159 @@
+--- /tmp/WCDuoStyle/Tweak.m	2026-12-05 10:38:20.312389543 +0800
++++ WCDuoStyle-fix/Tweak.m	2026-12-05 10:51:52.859387004 +0800
+@@ -44,6 +44,7 @@
+ static IMP WCDOriginalBarItemDidMove;
+ static IMP WCDOriginalBarItemIntrinsicSize;
+ static IMP WCDOriginalBarItemSizeThatFits;
++static IMP WCDOriginalNavigationBarLayout;
+ 
+ static Class WCDRightTopMenuBtnClass;
+ static IMP WCDOriginalRightTopMenuLayout;
+@@ -436,6 +437,25 @@
+     return inNavBar && inButtonBar;
+ }
+ 
++// FIX (chat top bar missing on entry): during a push transition the bar
++// items may not yet sit inside a _UIButtonBarStackView, so the strict
++// check above returns NO even though the item is already inside a
++// UINavigationBar. Accept "inside any navigation bar" as good enough
++// for attaching glass; the TitleView/TitleControl guard is kept.
++static BOOL WCDIsInsideNavigationBar(UIView *view) {
++    if ([NSStringFromClass(view.class) containsString:@"TitleView"]) return NO;
++    UIView *cur = view.superview;
++    int depth = 0;
++    while (cur && depth < 8) {
++        NSString *cls = NSStringFromClass(cur.class);
++        if ([cls containsString:@"TitleControl"] || [cls containsString:@"TitleView"]) return NO;
++        if ([cur isKindOfClass:UINavigationBar.class]) return YES;
++        cur = cur.superview;
++        depth++;
++    }
++    return NO;
++}
++
+ static BOOL WCDNavItemHasTextTitle(UIView *view) {
+     SEL btnSel = sel_registerName("barButton");
+     if ([view respondsToSelector:btnSel]) {
+@@ -472,13 +492,22 @@
+ 
+ static void WCDEnhanceBarItemView(UIView *barItem) {
+     if (!barItem) return;
+-    if (barItem.hidden || !WCDIsInsideNavigationButtonBar(barItem)) {
++    // FIX: only strip glass when the item is no longer in any navigation
++    // bar at all. During a push transition the strict button-bar check
++    // can briefly fail; stripping the glass there is what leaves the
++    // chat top bar bare on entry until a scroll forces a re-layout.
++    if (barItem.hidden || !WCDIsInsideNavigationBar(barItem)) {
+         UIView *oldGlass = [barItem viewWithTag:WCDFauxGlassTag];
+         if ([oldGlass isKindOfClass:WCDFauxGlassView.class]) {
+             [oldGlass removeFromSuperview];
+         }
+         return;
+     }
++    if (!WCDIsInsideNavigationButtonBar(barItem)) {
++        // Inside a nav bar but the _UIButtonBarStackView is not in place
++        // yet (push transition): still attach, do not bail out. The
++        // next layout pass will re-run this and refine the frame.
++    }
+     CGRect bounds = barItem.bounds;
+     if (bounds.size.width < 8.0 || bounds.size.height < 12.0 || bounds.size.width > 140.0) return;
+ 
+@@ -518,6 +547,86 @@
+ static void WCDHookBarItemDidMoveToSuperview(id self, SEL selector) {
+     ((void (*)(id, SEL))WCDOriginalBarItemDidMove)(self, selector);
+     WCDEnhanceBarItemView(self);
++    // FIX: the push animation can finish after this call, with the bar
++    // hierarchy only settling then. Retry once after the transition so
++    // a chat opened from the session list gets its top-bar glass on
++    // entry, instead of only after the first scroll.
++    __weak UIView *weakItem = (UIView *)self;
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
++                   dispatch_get_main_queue(), ^{
++        UIView *item = weakItem;
++        if (item && item.window) WCDEnhanceBarItemView(item);
++    });
++}
++
++// FIX (title / remark name has no glass at all): the plugin
++// deliberately skips TitleView everywhere — WCDIsInsideNavigationButtonBar
++// returns NO for it, the glass factory returns early for TitleView
++// content, and no hook ever enhances it. In the screenshots the
++// centre title ("iioy") is bare in BOTH states, while the back and
++// search buttons get glass after a scroll. Give the title the same
++// pill: glass sized to the label(s) inside it, not to the full-width
++// title container, so it does not become a bar-wide sheet.
++static void WCDTitleLabelUnion(UIView *view, UIView *host, int depth, CGRect *ioRect) {
++    if (!view || view.hidden || view.alpha < 0.01 || depth > 3) return;
++    if ([view isKindOfClass:UILabel.class]) {
++        NSString *text = [(UILabel *)view text];
++        if (text.length > 0 && !CGRectIsEmpty(view.bounds)) {
++            CGRect r = [view convertRect:view.bounds toView:host];
++            *ioRect = CGRectIsEmpty(*ioRect) ? r : CGRectUnion(*ioRect, r);
++        }
++        return;
++    }
++    for (UIView *sub in view.subviews) WCDTitleLabelUnion(sub, host, depth + 1, ioRect);
++}
++
++static void WCDEnhanceNavTitleView(UIView *titleView) {
++    if (!titleView || titleView.hidden || titleView.alpha < 0.01) return;
++    if (CGRectIsEmpty(titleView.bounds)) return;
++    CGRect labelRect = CGRectZero;
++    WCDTitleLabelUnion(titleView, titleView, 0, &labelRect);
++    if (CGRectIsEmpty(labelRect) || labelRect.size.width < 8.0) return;
++    CGFloat pillH = MIN(36.0, labelRect.size.height + 10.0);
++    if (pillH < 24.0) pillH = 24.0;
++    CGFloat pillW = MIN(labelRect.size.width + 24.0, titleView.bounds.size.width);
++    if (pillW < 20.0) return;
++    CGRect pillFrame = CGRectMake(floor((titleView.bounds.size.width - pillW) * 0.5),
++                                  floor((titleView.bounds.size.height - pillH) * 0.5),
++                                  pillW, pillH);
++    titleView.clipsToBounds = NO;
++    WCDAttachFauxGlass(titleView, pillFrame, pillH * 0.5);
++}
++
++// FIX: re-enhance every bar item whenever the navigation bar itself
++// lays out. UINavigationBar layout fires on push, on appearance
++// changes and when content scrolls under the bar, so this covers the
++// entry case that the per-item layout hooks miss.
++static void WCDEnhanceNavigationBarItems(UIView *view) {
++    if (!view) return;
++    if ([view isKindOfClass:UINavigationBar.class]) {
++        // UINavigationItem.titleView is not always a "TitleView" class,
++        // so try it explicitly as well as the sweep below.
++        id topItem = ((id (*)(id, SEL))objc_msgSend)(view, sel_registerName("topItem"));
++        if ([topItem respondsToSelector:sel_registerName("titleView")]) {
++            UIView *tv = ((UIView *(*)(id, SEL))objc_msgSend)(topItem, sel_registerName("titleView"));
++            if (tv) WCDEnhanceNavTitleView(tv);
++        }
++    }
++    NSString *cls = NSStringFromClass(view.class);
++    if ([cls containsString:@"TitleView"]) {
++        WCDEnhanceNavTitleView(view);
++        return; // do not recurse into the title for more title pills
++    }
++    if ((WCDBarItemCustomViewClass && [view isKindOfClass:WCDBarItemCustomViewClass]) ||
++        (WCDRightTopMenuBtnClass && [view isKindOfClass:WCDRightTopMenuBtnClass])) {
++        WCDEnhanceBarItemView(view);
++    }
++    for (UIView *sub in view.subviews) WCDEnhanceNavigationBarItems(sub);
++}
++
++static void WCDHookNavigationBarLayoutSubviews(id self, SEL selector) {
++    ((void (*)(id, SEL))WCDOriginalNavigationBarLayout)(self, selector);
++    WCDEnhanceNavigationBarItems(self);
+ }
+ 
+ static void WCDHookRightTopMenuLayout(id self, SEL selector) {
+@@ -1539,6 +1648,11 @@
+                                       (IMP)WCDHookRightTopMenuDidMove, &WCDOriginalRightTopMenuDidMove,
+                                       @encode(void), 2, NULL);
+     }
++    // FIX: nav-bar-level sweep, installed in the cross-version section
++    // so it also runs on iOS 26+ (before the early return below).
++    installed += WCDInstallMethod(UINavigationBar.class, @selector(layoutSubviews),
++                                  (IMP)WCDHookNavigationBarLayoutSubviews, &WCDOriginalNavigationBarLayout,
++                                  @encode(void), 2, NULL);
+     WCDInputToolViewBarClass = NSClassFromString(@"InputToolViewBar");
+     if (WCDInputToolViewBarClass) {
+         installed += WCDInstallMethod(WCDInputToolViewBarClass, @selector(layoutSubviews),
