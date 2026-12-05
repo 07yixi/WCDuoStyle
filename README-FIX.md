@@ -5,6 +5,23 @@
 - 图二（10:46，当前页向上滑了一下）：顶部返回变成玻璃圆、搜索 + `...` 变成一个玻璃胶囊；但中间的备注名 `iioy` 依然没有玻璃。
 - 只出现在个别联系人聊天记录里；底部输入框的玻璃两张图里一直都在。
 
+## v2 修正（2026-12-05 11:47，v1 装上后“跟没改之前一样”）
+
+v1 发出去的 dylib 里补丁确实在（原版里 `BaseMsgContentViewController`、`scrollEdgeAppearance`、`MMBarItemCustomView` 这几个字符串是 0 个，v1 的是 2 个、2 个、2 个），但装上后顶部还是裸的。问题出在挂玻璃的那一步本身：
+
+- **真正卡住 v1 的是 `WCDAttachFauxGlass` 开头的 `WCDContainsVisualEffectView` 检查**：iOS 26 的导航按钮 / 标题视图里**本来就含有一个原生玻璃容器**（`UIVisualEffectView`，effect 非空、alpha 1、没隐藏），只是在顶边时它渲染出来是透明的。原版代码一看到“已经有视觉效果视图”就直接返回 nil，什么都不挂。v1 的聊天页刷新、标题挂玻璃最后都走到同一个函数，全被这一步拦住了。
+- 同一个毛病也让 v1 的去重检查（`WCDHasNativeNavPlatterInAncestors`）在顶边就误判“原生胶囊已激活”，把刚挂的兜底玻璃又拆掉。
+
+v2 的改法：
+
+1. 新增 `WCDAttachFauxGlassForced()`：跳过“已有视觉效果视图就返回 nil”那一步，聊天页的按钮和标题都走这个强制挂法。
+2. 去重不再靠看视图：新增 `WCDChatTableView()` / `WCDChatIsAtTopEdge()`，直接读消息列表的 `contentOffset.y`（`getMsgTableView` 拿不到就找第一个 `UITableView`）。在顶边（≤ 8）就强制挂兜底玻璃；滑开以后（> 8）就拆掉，让微信自己的胶囊接管。`contentOffset` 是唯一能区分“透明容器”和“可见胶囊”的可靠信号。
+3. 聊天页钩子新增 `scrollViewDidScroll:`（只在聊天页控制器确实实现了它时才装），滑动时也刷新一次，保证滑开后兜底玻璃及时拆掉；短记录聊天滑不动，兜底玻璃就一直留着，正好。
+4. `WCDHasNativeNavPlatterInAncestors()` 收紧：只看按钮自己、它的子视图和兄弟视图，不再扫整条祖先链到导航栏，避免被导航栏整条的背景效果视图误触发。
+5. 新增 `WCDViewBelongsToChatVC()`：全局扫视那条线（`WCDEnhanceBarItemView`）在聊天页上不再拆玻璃，聊天页的玻璃生死只由第 2 点的滚动位置决定。
+
+注意：如果 `BaseMsgContentViewController` 在最新版微信里改名了，v2 也挂不上（和 v1 一样）。v2 装上后如果顶部还是裸的，基本就坐实是类名问题，下一步就得从最新版微信里确认真实类名。
+
 ## 根因（对照 1.3.0 源码 `Tweak.m`，已证实的部分；结论是两边分析合并后的最终版）
 
 1. **顶部按钮：iOS 26 的 scrollEdgeAppearance 顶边透明态（主因，Gemini 的分析）**。iOS 26 的导航栏在消息列表处于顶边（未滚动）时用 `scrollEdgeAppearance`，这时是透明态，微信自己的玻璃胶囊不会出现。记录短的聊天一进来列表就在顶边，栏一直透明；向上滑一下才切到 `standardAppearance`，胶囊出现。这正好解释了为什么只在个别联系人出现：那个聊天只有 3 条消息（10 月 10 日、12 日），一屏都不到，列表永远在顶边；记录长的聊天一进来消息就顶到导航栏下面，条件已经满足，玻璃立刻就有了。图二里搜索 + `...` 合并在一个联合胶囊里，也是 iOS 26 原生 `UINavigationBar` 的行为。
@@ -52,6 +69,7 @@ WCD_OBFUSCATE=0 ./scripts/build-local.sh rootless # 或 roothide / rootful，按
 3. 退出重进一次，换几个正常联系人、群聊、搜索页看一眼，确认没有多出奇怪的玻璃、标题没有被盖住。
 4. 如果标题胶囊看着太大/太小，把 `WCDMountChatTitleGlass` 里 `+28` / `+12` / `36–44` 这几个数告诉我，我再调。
 5. 如果进页面顶部还是裸的，把截图发我，接下来最可疑的就是最新版微信的类名变了（`BaseMsgContentViewController` 没挂上钩子）。
+6. v2 之后如果出现“滑开后玻璃变两层”的情况，说明 `scrollViewDidScroll:` 没挂上（聊天页控制器没实现它），告诉我，我再换一种拆玻璃的方式。
 
 ## 文件
 
