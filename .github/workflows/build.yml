@@ -1,0 +1,40 @@
+# Build the patched WCDuoStyle with Theos on a GitHub-hosted Mac.
+# No Mac needed locally: GitHub provides the macOS runner + Xcode.
+# Run manually from the Actions tab (workflow_dispatch).
+name: Build WCDuoStyle (patched)
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: brew install ldid dpkg make
+      - name: Install Theos
+        run: |
+          git clone --recursive https://github.com/theos/theos.git "$HOME/theos"
+          rm -rf "$HOME/theos/sdks"
+          mkdir -p "$HOME/theos/sdks"
+          SDK_DIR=$(ls -d /Applications/Xcode*.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS*.sdk 2>/dev/null | sort -V | tail -n 1)
+          echo "Xcode SDK: $SDK_DIR"
+          ln -s "$SDK_DIR" "$HOME/theos/sdks/$(basename "$SDK_DIR")"
+          ls "$HOME/theos/sdks"
+      - name: Build (no obfuscation)
+        run: |
+          export THEOS="$HOME/theos"
+          export PATH="$(brew --prefix make)/libexec/gnubin:$PATH"
+          make --version | head -1
+          WCD_OBFUSCATE=0 ./scripts/build-local.sh rootless rootful
+          ls -R dist || true
+      - name: Upload built packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: WCDuoStyle-1.3.0-patched
+          path: |
+            dist/**
+          if-no-files-found: error
